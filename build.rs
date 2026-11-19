@@ -1,4 +1,4 @@
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::Command;
 
 const KERNEL: &str = "kernels/vanity.cu";
@@ -17,14 +17,18 @@ fn main() {
     }
 
     let out = PathBuf::from(std::env::var("OUT_DIR").unwrap());
-    let cuda = std::env::var("CUDA_PATH").expect("CUDA_PATH is not set; install the CUDA Toolkit");
-    let mut nvcc = Command::new(Path::new(&cuda).join("bin").join("nvcc"));
+    let compiler = std::env::var_os("CUDA_PATH")
+        .map(|root| PathBuf::from(root).join("bin").join("nvcc"))
+        .unwrap_or_else(|| PathBuf::from("nvcc"));
+    let mut nvcc = Command::new(compiler);
     nvcc.args(["-ptx", "-O3", "-arch=sm_89", "-o"])
         .arg(out.join("vanity.ptx"))
         .arg(KERNEL);
     if let Some(cl) = cc::windows_registry::find_tool("x86_64-pc-windows-msvc", "cl.exe") {
         nvcc.arg("-ccbin").arg(cl.path().parent().unwrap());
     }
-    let status = nvcc.status().expect("failed to run nvcc");
+    let status = nvcc.status().expect(
+        "failed to run nvcc; install the CUDA Toolkit and set CUDA_PATH or add nvcc to PATH",
+    );
     assert!(status.success(), "nvcc failed to compile {KERNEL}");
 }

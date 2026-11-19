@@ -1,9 +1,9 @@
 use crate::field::Fe;
 use crate::walk::{Ctx, Seed, step_point};
+use color_eyre::eyre::{Result, WrapErr};
 use cudarc::driver::sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT;
 use cudarc::driver::{CudaContext, CudaFunction, CudaStream, LaunchConfig, PushKernelArg};
 use cudarc::nvrtc::Ptx;
-use color_eyre::eyre::{Result, WrapErr};
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, sync_channel};
 
@@ -75,7 +75,9 @@ fn words(f: Fe) -> [u32; 8] {
 fn build_table(o: Orientation) -> Vec<u32> {
     let steps = (1..=BATCH as u64).chain([KEYS]);
     let pts = steps.map(|i| o.step(i));
-    pts.flat_map(|(u, v)| [words(u), words(v)]).flatten().collect()
+    pts.flat_map(|(u, v)| [words(u), words(v)])
+        .flatten()
+        .collect()
 }
 
 /// A GPU thread's own seed and its first center ±(s0 + 8 BATCH)B as words of u then v.
@@ -86,14 +88,13 @@ struct Lane {
 }
 
 impl Lane {
-    fn new(o: Orientation) -> Lane {
-        let seed = Seed::random();
+    fn new(o: Orientation) -> Result<Lane> {
+        let seed = Seed::random()?;
         let (u1, u2) = (seed.u(BATCH as u64), seed.u(BATCH as u64 + 1));
-        let center = [words(u1), words(o.recover(u1, u2))].concat();
-        Lane {
-            seed,
-            center: center.try_into().unwrap(),
-        }
+        let mut center = [0; 16];
+        center[..8].copy_from_slice(&words(u1));
+        center[8..].copy_from_slice(&words(o.recover(u1, u2)));
+        Ok(Lane { seed, center })
     }
 }
 
@@ -101,6 +102,7 @@ struct Gpu {
     stream: Arc<CudaStream>,
     walk: CudaFunction,
     walk_fast: CudaFunction,
+    walk_prefix: CudaFunction,
     blocks: u32,
 }
 
@@ -115,12 +117,24 @@ impl Gpu {
             stream: cu.default_stream(),
             walk: module.load_function("walk")?,
             walk_fast: module.load_function("walk_fast")?,
+            walk_prefix: module.load_function("walk_prefix")?,
             blocks: sms * BLOCKS_PER_SM,
         })
     }
 
     fn threads(&self) -> usize {
         (self.blocks * BLOCK) as usize
+    }
+
+    fn kernel(&self, matcher: &crate::pattern::Matcher) -> &CudaFunction {
+        let len = matcher.min_len();
+        if len >= 3 && matches!(matcher.groups.as_slice(), [(_, values)] if values.len() == 1) {
+            &self.walk_prefix
+        } else if len >= 5 {
+            &self.walk_fast
+        } else {
+            &self.walk
+        }
     }
 }
 
@@ -131,14 +145,22 @@ pub fn run(ctx: &Ctx) -> Result<()> {
     std::thread::scope(|s| {
         for _ in 0..std::thread::available_parallelism().map_or(1, |n| n.get()) {
             let tx = tx.clone();
-            s.spawn(move || while tx.send(Lane::new(o)).is_ok() {});
+            s.spawn(move || {
+                loop {
+                    let lane = Lane::new(o);
+                    let failed = lane.is_err();
+                    if tx.send(lane).is_err() || failed {
+                        break;
+                    }
+                }
+            });
         }
         drop(tx);
         search(ctx, o, rx)
     })
 }
 
-fn search(ctx: &Ctx, o: Orientation, lanes: Receiver<Lane>) -> Result<()> {
+fn search(ctx: &Ctx, o: Orientation, lanes: Receiver<Result<Lane>>) -> Result<()> {
     let gpu = Gpu::new().wrap_err("failed to initialize CUDA")?;
     let stream = &gpu.stream;
     let threads = gpu.threads();
@@ -155,8 +177,7 @@ fn search(ctx: &Ctx, o: Orientation, lanes: Receiver<Lane>) -> Result<()> {
     let (values, starts) = (stream.clone_htod(&values)?, stream.clone_htod(&starts)?);
     let (n_groups, max_hits, iters) = (groups.len() as u32, MAX_HITS, ITERS);
     let chars = stream.clone_htod(&ctx.matcher.char_sets())?;
-    // The fast kernel filters on characters 3..5, so every pattern must have them.
-    let walk = if ctx.matcher.min_len() >= 5 { &gpu.walk_fast } else { &gpu.walk };
+    let walk = gpu.kernel(&ctx.matcher);
     let mut hits = stream.alloc_zeros::<u32>(1 + 5 * MAX_HITS as usize)?;
     let cfg = LaunchConfig {
         grid_dim: (gpu.blocks, 1, 1),
@@ -164,7 +185,10 @@ fn search(ctx: &Ctx, o: Orientation, lanes: Receiver<Lane>) -> Result<()> {
         shared_mem_bytes: 0,
     };
 
-    let mut owned: Vec<Lane> = lanes.iter().take(threads).collect();
+    let mut owned = Vec::with_capacity(threads);
+    for _ in 0..threads {
+        owned.push(lanes.recv()??);
+    }
     let centers: Vec<u32> = owned.iter().flat_map(|l| l.center).collect();
     let mut state = stream.clone_htod(&centers)?;
     // Iteration at which each thread's current lane started.
@@ -190,15 +214,26 @@ fn search(ctx: &Ctx, o: Orientation, lanes: Receiver<Lane>) -> Result<()> {
         }
         // Report at most one key per lane, then give that thread a fresh, unrelated lane.
         let next = (launch + 1) * ITERS as u64;
-        let records = h[1..].as_chunks().0.iter().take(h[0].min(MAX_HITS) as usize);
+        let records = h[1..]
+            .as_chunks()
+            .0
+            .iter()
+            .take(h[0].min(MAX_HITS) as usize);
         for &[tid, j, it, hi, lo] in records {
+            if ctx.done() {
+                return Ok(());
+            }
             let t = tid as usize;
             if since[t] == next {
                 continue;
             }
             let k = launch * ITERS as u64 + it as u64 - since[t];
-            ctx.report(&owned[t].seed, k * KEYS + j as u64, (hi as u64) << 32 | lo as u64)?;
-            owned[t] = lanes.recv()?;
+            ctx.report(
+                &owned[t].seed,
+                k * KEYS + j as u64,
+                (hi as u64) << 32 | lo as u64,
+            )?;
+            owned[t] = lanes.recv()??;
             stream.memcpy_htod(&owned[t].center, &mut state.slice_mut(16 * t..16 * t + 16))?;
             since[t] = next;
         }
@@ -236,7 +271,7 @@ mod tests {
         for n in [1, 40, KEYS] {
             let q = o.step(n);
             assert!(on_curve(q));
-            let lane = Lane::new(o);
+            let lane = Lane::new(o).unwrap();
             let (u, v) = (from_words(&lane.center[..8]), from_words(&lane.center[8..]));
             assert_eq!(u.to_bytes(), u_of(&lane.seed, BATCH as u64));
             assert!(on_curve((u, v)));
@@ -269,6 +304,14 @@ mod tests {
         w[16..24].copy_from_slice(&[0xffffffee, !0, !0, !0, !0, !0, !0, 0x7fffffff]);
         w[24..32].fill(!0);
         w[32..40].fill(0);
+        // Immediately below and at 2p, respectively.
+        w[40..56].fill(!0);
+        w[40] -= 38;
+        w[48] -= 37;
+        // p - 1 and a large low word below the canonicalization threshold.
+        w[56..64].copy_from_slice(&[0xffffffec, !0, !0, !0, !0, !0, !0, 0x7fffffff]);
+        w[64..72].fill(!0);
+        w[66] -= 1;
         let b0 = 8 * n as usize;
         w[b0 + 8..b0 + 16].fill(!0);
         w[b0 + 32..b0 + 40].copy_from_slice(&[0, 1, 0, 0, 0, 0, 0, 0]);
@@ -327,7 +370,10 @@ mod tests {
             );
             let approx = (o[43] as u64) << 32 | o[42] as u64;
             let e = sqr_low(&a[8 * i..8 * i + 8]).wrapping_sub(approx);
-            assert!(e.is_multiple_of(38) && e / 38 <= 16, "sqr_low {i}: off by {e}");
+            assert!(
+                e.is_multiple_of(38) && e / 38 <= 16,
+                "sqr_low {i}: off by {e}"
+            );
         }
     }
 
@@ -346,16 +392,16 @@ mod tests {
         (x[1] << 32 | x[0]).wrapping_add(38u64.wrapping_mul(x[9] << 32 | x[8]))
     }
 
-    /// Runs `iters` iterations on 256 threads and checks every hit and the final centers with dalek.
-    fn walk_matches_dalek(fast: bool, m: crate::pattern::Matcher, iters: u32, min_hits: u32) {
+    fn run_walk(
+        m: &crate::pattern::Matcher,
+        centers: &[u32],
+        iters: u32,
+        max_hits: u32,
+    ) -> (Vec<u32>, Vec<u32>) {
         let gpu = Gpu::new().unwrap();
         let stream = &gpu.stream;
-        let (blocks, threads) = (2u32, 2 * BLOCK as usize);
-        let o = Orientation::new();
-        let lanes: Vec<Lane> = (0..threads).map(|_| Lane::new(o)).collect();
-        let centers: Vec<u32> = lanes.iter().flat_map(|l| l.center).collect();
-        let mut state = stream.clone_htod(&centers).unwrap();
-        let table = stream.clone_htod(&build_table(o)).unwrap();
+        let mut state = stream.clone_htod(centers).unwrap();
+        let table = stream.clone_htod(&build_table(Orientation::new())).unwrap();
         let masks = stream
             .clone_htod(&m.groups.iter().map(|g| g.0).collect::<Vec<_>>())
             .unwrap();
@@ -370,9 +416,10 @@ mod tests {
         let values = stream.clone_htod(&values).unwrap();
         let chars = stream.clone_htod(&m.char_sets()).unwrap();
         let groups = m.groups.len() as u32;
-        let max_hits = 4 * min_hits + 64;
-        let mut hits = stream.alloc_zeros::<u32>(1 + 5 * max_hits as usize).unwrap();
-        let mut b = stream.launch_builder(if fast { &gpu.walk_fast } else { &gpu.walk });
+        let mut hits = stream
+            .alloc_zeros::<u32>(1 + 5 * max_hits as usize)
+            .unwrap();
+        let mut b = stream.launch_builder(gpu.kernel(m));
         b.arg(&mut state)
             .arg(&table)
             .arg(&masks)
@@ -382,13 +429,26 @@ mod tests {
             .arg(&chars);
         b.arg(&mut hits).arg(&max_hits).arg(&iters);
         let cfg = LaunchConfig {
-            grid_dim: (blocks, 1, 1),
+            grid_dim: ((centers.len() / 16) as u32 / BLOCK, 1, 1),
             block_dim: (BLOCK, 1, 1),
             shared_mem_bytes: 0,
         };
         unsafe { b.launch(cfg) }.unwrap();
 
-        let h = stream.clone_dtoh(&hits).unwrap();
+        (
+            stream.clone_dtoh(&hits).unwrap(),
+            stream.clone_dtoh(&state).unwrap(),
+        )
+    }
+
+    /// Checks every hit and the final centers against dalek.
+    fn walk_matches_dalek(m: crate::pattern::Matcher, iters: u32, min_hits: u32) {
+        let o = Orientation::new();
+        let threads = 2 * BLOCK as usize;
+        let lanes: Vec<_> = (0..threads).map(|_| Lane::new(o).unwrap()).collect();
+        let centers: Vec<_> = lanes.iter().flat_map(|l| l.center).collect();
+        let max_hits = 4 * min_hits + 64;
+        let (h, s) = run_walk(&m, &centers, iters, max_hits);
         assert!(h[0] >= min_hits && h[0] <= max_hits, "hits: {}", h[0]);
         let mut sides = [false; 2];
         for r in h[1..].as_chunks::<5>().0.iter().take(h[0] as usize) {
@@ -401,7 +461,6 @@ mod tests {
         }
         assert_eq!(sides, [true; 2]);
 
-        let s = stream.clone_dtoh(&state).unwrap();
         let get = |c: usize, tid: usize| from_words(&s[tid * 16 + c * 8..tid * 16 + c * 8 + 8]);
         for tid in [0, 17, threads - 1] {
             let p = (get(0, tid), get(1, tid));
@@ -415,15 +474,14 @@ mod tests {
     fn walk_exact() {
         let m = crate::pattern::Matcher::new(&["A".into(), "wg".into()], false).unwrap();
         let expect = 2 * BLOCK * KEYS as u32 * 3 / 64;
-        walk_matches_dalek(false, m, 3, expect * 3 / 4);
+        walk_matches_dalek(m, 3, expect * 3 / 4);
     }
 
-    /// Prefixes "???AA" and "???gA": 2^19 patterns of 30 bits, so hits are frequent while the fast
-    /// filter on characters 3..5 stays selective. 'A' (0) takes the wrap-around path and 'g' (32)
-    /// the single evaluation.
+    /// Many five-character prefixes make both signs frequent enough to verify the bitmap filter.
     #[test]
     fn walk_fast() {
-        let alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/".as_bytes();
+        let alphabet =
+            "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/".as_bytes();
         let prefixes: Vec<String> = (0..1 << 18)
             .flat_map(|n: usize| {
                 let c = |k: usize| alphabet[n >> (6 * k) & 63] as char;
@@ -434,6 +492,38 @@ mod tests {
         assert_eq!(m.min_len(), 5);
         let iters = 4;
         let expect = 2 * BLOCK * KEYS as u32 * iters / 2048;
-        walk_matches_dalek(true, m, iters, expect * 3 / 4);
+        walk_matches_dalek(m, iters, expect * 3 / 4);
+    }
+
+    #[test]
+    fn single_prefix_finds_both_sides() {
+        use base64::{Engine, engine::general_purpose::STANDARD};
+
+        let o = Orientation::new();
+        let first = 10_000;
+        let centers: Vec<_> = (0..BLOCK)
+            .flat_map(|tid| {
+                let (u, v) = o.step(first + tid as u64 * BATCH as u64);
+                [words(u), words(v)].into_iter().flatten()
+            })
+            .collect();
+        // This point lies halfway between the first two lane centers.
+        let distance = BATCH as u64 / 2;
+        let public = step_point(first + distance).to_bytes();
+        let encoded = STANDARD.encode(public);
+        let value = u64::from_be_bytes(public[..8].try_into().unwrap());
+        for len in [3, 4, 5, 6, 10] {
+            let m = crate::pattern::Matcher::new(&[encoded[..len].to_owned()], false).unwrap();
+            let (hits, _) = run_walk(&m, &centers, 1, 64);
+            assert!(hits[0] <= 64);
+            let records = &hits[1..1 + 5 * hits[0] as usize];
+            for (tid, j) in [(0, BATCH as u32 + distance as u32), (1, distance as u32)] {
+                let expected = [tid, j, 0, (value >> 32) as u32, value as u32];
+                assert!(
+                    records.as_chunks::<5>().0.contains(&expected),
+                    "len={len} tid={tid}"
+                );
+            }
+        }
     }
 }

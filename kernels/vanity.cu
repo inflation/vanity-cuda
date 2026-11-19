@@ -381,8 +381,17 @@ __device__ __forceinline__ fe block_invert(const fe &a) {
 
 // First 8 bytes of the canonical encoding, as a big-endian integer.
 __device__ __forceinline__ uint64_t fe_prefix(const fe &x) {
-    fe a = fe_canonical(x);
-    return (uint64_t)__byte_perm(a.v[0], 0, 0x0123) << 32 | __byte_perm(a.v[1], 0, 0x0123);
+    uint64_t lo = (uint64_t)x.v[1] << 32 | x.v[0];
+    uint32_t correction = 19 * (x.v[7] >> 31);
+    // After folding bit 255, one more subtraction of p may be needed. The
+    // low word gains another 19 exactly when the remaining 255 bits plus
+    // correction + 19 reach 2^255.
+    if (lo > UINT64_MAX - (correction + 19) &&
+        (x.v[2] & x.v[3] & x.v[4] & x.v[5] & x.v[6] & (x.v[7] | 0x80000000u)) == UINT32_MAX) {
+        correction += 19;
+    }
+    lo += correction;
+    return (uint64_t)__byte_perm((uint32_t)lo, 0, 0x0123) << 32 | __byte_perm((uint32_t)(lo >> 32), 0, 0x0123);
 }
 
 // Prefix groups: values[starts[g]..starts[g + 1]] are sorted and compared against x & masks[g].
@@ -392,7 +401,7 @@ __device__ __forceinline__ bool matches(const uint64_t *masks, const uint32_t *s
         uint64_t key = x & masks[g];
         uint32_t lo = starts[g], hi = starts[g + 1];
         while (lo < hi) {
-            uint32_t mid = (lo + hi) / 2;
+            uint32_t mid = lo + (hi - lo) / 2;
             uint64_t v = values[mid];
             if (v == key) return true;
             if (v < key) lo = mid + 1;
@@ -421,17 +430,22 @@ __device__ __forceinline__ fe entry(const uint32_t *__restrict__ table, int i, i
     return {{lo.x, lo.y, lo.z, lo.w, hi.x, hi.y, hi.z, hi.w}};
 }
 
-// Low 64 bits of X_lo + 38 X_hi' for X = a^2 = X_lo + 2^256 X_hi, where X_hi' = X_hi - e with
+// Low 32 or 64 bits of X_lo + 38 X_hi' for X = a^2 = X_lo + 2^256 X_hi, where X_hi' = X_hi - e with
 // e in [0, 16]: columns 0..6 and the low halves of column 7 carry at most 7 + 8 into X_hi, so they
 // are skipped, and columns 8 and 9 are only needed mod 2^64 and mod 2^32.
-__device__ __forceinline__ uint64_t sqr_low(const fe &a) {
+template <typename Word>
+__device__ __forceinline__ Word sqr_low(const fe &a) {
     const uint32_t *v = a.v;
-    uint64_t lo = (uint64_t)v[0] * v[0] + ((uint64_t)(v[0] * v[1]) << 33);
-    uint64_t c7 = (uint64_t)__umulhi(v[0], v[7]) + __umulhi(v[1], v[6]) + __umulhi(v[2], v[5]) +
-                  __umulhi(v[3], v[4]);
-    uint64_t c8 = (uint64_t)v[1] * v[7] + (uint64_t)v[2] * v[6] + (uint64_t)v[3] * v[5];
-    uint32_t c9 = v[2] * v[7] + v[3] * v[6] + v[4] * v[5];
-    uint64_t hi = 2 * (c7 + c8) + (uint64_t)v[4] * v[4] + ((uint64_t)c9 << 33);
+    Word lo = (Word)v[0] * v[0];
+    Word c7 = (Word)__umulhi(v[0], v[7]) + __umulhi(v[1], v[6]) +
+              __umulhi(v[2], v[5]) + __umulhi(v[3], v[4]);
+    Word c8 = (Word)v[1] * v[7] + (Word)v[2] * v[6] + (Word)v[3] * v[5];
+    Word hi = 2 * (c7 + c8) + (Word)v[4] * v[4];
+    if (sizeof(Word) == 8) {
+        uint32_t c9 = v[2] * v[7] + v[3] * v[6] + v[4] * v[5];
+        hi += (uint64_t)c9 << 33;
+        lo += (uint64_t)(v[0] * v[1]) << 33;
+    }
     return lo + 38 * hi;
 }
 
@@ -449,7 +463,7 @@ extern "C" __global__ void field_test(const uint32_t *a, const uint32_t *b, uint
         for (int k = 0; k < 8; k++) o[8 * j + k] = r[j].v[k];
     uint64_t p = fe_prefix(x);
     o[40] = (uint32_t)(p >> 32), o[41] = (uint32_t)p;
-    uint64_t l = sqr_low(x);
+    uint64_t l = sqr_low<uint64_t>(x);
     o[42] = (uint32_t)l, o[43] = (uint32_t)(l >> 32);
 }
 
@@ -462,16 +476,14 @@ struct Matcher {
     uint64_t chars3_wide;  // chars[3] widened by one position either way
     uint32_t *hits;
     uint32_t max_hits;
+    uint32_t prefix_mask, prefix_limit;
 };
 
 // Hits are appended as (tid, j, iter, prefix hi, prefix lo) after the count in hits[0].
-// The prefix filter assumes u mod p = u - p * (u >> 255), which only fails for u in [p, 2^255) or
-// u >= 2p (probability ~2^-250); matches are confirmed with the exact prefix.
 __device__ __forceinline__ void check(const Matcher &m, const fe &u, uint32_t tid, uint32_t j, uint32_t it) {
-    uint64_t lo = lo64(u) + 19 * (u.v[7] >> 31);
-    uint64_t p = (uint64_t)__byte_perm((uint32_t)lo, 0, 0x0123) << 32 | __byte_perm((uint32_t)(lo >> 32), 0, 0x0123);
+    uint64_t p = fe_prefix(u);
     bool maybe = m.chars[0] >> (p >> 58) & m.chars[1] >> (p >> 52 & 63) & 1;
-    if (maybe && matches(m.masks, m.starts, m.values, m.groups, p) && fe_prefix(u) == p) {
+    if (maybe && matches(m.masks, m.starts, m.values, m.groups, p)) {
         uint32_t k = atomicAdd(m.hits, 1);
         if (k < m.max_hits) {
             uint32_t *h = m.hits + 1 + 5 * k;
@@ -499,12 +511,25 @@ __device__ __forceinline__ bool maybe_fast(const Matcher &m, uint64_t l) {
     return any;
 }
 
+enum Filter { EXACT, BITMAP, SINGLE_PREFIX };
+
+template <Filter F>
+__device__ __forceinline__ bool maybe_match(const Matcher &m, const fe &slope, uint64_t base) {
+    if (F == SINGLE_PREFIX) {
+        uint32_t estimate = sqr_low<uint32_t>(slope) - (uint32_t)base;
+        // Every correction is a multiple of 19. Division modulo the known bytes
+        // maps the 116 possible corrections to consecutive integers, even across wraparound.
+        constexpr uint32_t inv19 = 0x286bca1bu;
+        return (((m.prefix_limit - estimate) * inv19) & m.prefix_mask) <= 115u;
+    }
+    return maybe_fast(m, sqr_low<uint64_t>(slope) - base);
+}
+
 // Each thread holds a center C and checks u(C + (j - BATCH) G) for j in 0..=2 BATCH, where
 // table entry i < BATCH is (i + 1) G and entry BATCH is the center step (2 BATCH + 1) G.
 // On v^2 = u^3 + A u^2 + u, u(C +- P) = lambda^2 - A - uC - uP with lambda = (+-vP - vC) / (uP - uC),
 // so both signs share one inverse, and all inverses of a thread share one batch inversion.
-// FAST (every prefix has at least 5 characters) first filters on the low 64 bits of u.
-template <bool FAST>
+template <Filter F>
 __device__ __forceinline__ void walk_body(uint32_t *state, const uint32_t *__restrict__ table, const Matcher &m,
                                           uint32_t iters) {
     uint32_t tid = blockIdx.x * blockDim.x + threadIdx.x;
@@ -529,11 +554,11 @@ __device__ __forceinline__ void walk_body(uint32_t *state, const uint32_t *__res
             fe di = fe_mul(inv, acc[i]);
             inv = fe_mul(inv, fe_sub(ru, cu));
             fe lp = fe_mul(fe_sub(rv, cv), di), lm = fe_mul(fe_add(rv, cv), di);
-            if (FAST) {
+            if (F != EXACT) {
                 uint64_t base = lo64(a_cu) + lo64(ru);
-                if (maybe_fast(m, sqr_low(lp) - base))
+                if (maybe_match<F>(m, lp, base))
                     check(m, fe_sub(fe_sqr(lp), fe_add(a_cu, ru)), tid, BATCH + 1 + i, it);
-                if (maybe_fast(m, sqr_low(lm) - base))
+                if (maybe_match<F>(m, lm, base))
                     check(m, fe_sub(fe_sqr(lm), fe_add(a_cu, ru)), tid, BATCH - 1 - i, it);
             } else {
                 fe base = fe_add(a_cu, ru);
@@ -553,7 +578,7 @@ __device__ __forceinline__ void walk_body(uint32_t *state, const uint32_t *__res
 __device__ __forceinline__ Matcher matcher(const uint64_t *masks, const uint32_t *starts, const uint64_t *values,
                                            uint32_t groups, const uint64_t *chars, uint32_t *hits,
                                            uint32_t max_hits) {
-    Matcher m = {masks, starts, values, groups, {}, 0, hits, max_hits};
+    Matcher m = {masks, starts, values, groups, {}, 0, hits, max_hits, 0, 0};
     for (int i = 0; i < 6; i++) m.chars[i] = chars[i];
     m.chars3_wide = m.chars[3] << 1 | m.chars[3] | m.chars[3] >> 1;
     return m;
@@ -563,12 +588,26 @@ extern "C" __global__ void __launch_bounds__(BLOCK, BLOCKS_PER_SM)
     walk(uint32_t *state, const uint32_t *__restrict__ table, const uint64_t *masks, const uint32_t *starts,
          const uint64_t *values, uint32_t groups, const uint64_t *chars, uint32_t *hits, uint32_t max_hits,
          uint32_t iters) {
-    walk_body<false>(state, table, matcher(masks, starts, values, groups, chars, hits, max_hits), iters);
+    walk_body<EXACT>(state, table, matcher(masks, starts, values, groups, chars, hits, max_hits), iters);
 }
 
 extern "C" __global__ void __launch_bounds__(BLOCK, BLOCKS_PER_SM)
     walk_fast(uint32_t *state, const uint32_t *__restrict__ table, const uint64_t *masks, const uint32_t *starts,
               const uint64_t *values, uint32_t groups, const uint64_t *chars, uint32_t *hits, uint32_t max_hits,
               uint32_t iters) {
-    walk_body<true>(state, table, matcher(masks, starts, values, groups, chars, hits, max_hits), iters);
+    walk_body<BITMAP>(state, table, matcher(masks, starts, values, groups, chars, hits, max_hits), iters);
+}
+
+extern "C" __global__ void __launch_bounds__(BLOCK, BLOCKS_PER_SM)
+    walk_prefix(uint32_t *state, const uint32_t *__restrict__ table, const uint64_t *masks, const uint32_t *starts,
+                const uint64_t *values, uint32_t groups, const uint64_t *chars, uint32_t *hits, uint32_t max_hits,
+                uint32_t iters) {
+    Matcher m = matcher(masks, starts, values, groups, chars, hits, max_hits);
+    // Use up to four complete low bytes fixed by this prefix.
+    uint32_t bytes = __popcll(masks[0]) / 8;
+    m.prefix_mask = bytes >= 4 ? ~0u : (1u << (8 * bytes)) - 1;
+    uint32_t target = __byte_perm((uint32_t)(values[0] >> 32), 0, 0x0123);
+    // target - estimate is in [-95, 2090] modulo the known bytes.
+    m.prefix_limit = target + 95u;
+    walk_body<SINGLE_PREFIX>(state, table, m, iters);
 }

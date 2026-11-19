@@ -1,6 +1,6 @@
 use crate::field::Fe;
 use crate::pattern::Matcher;
-use color_eyre::eyre::{Result, ensure};
+use color_eyre::eyre::{Result, ensure, eyre};
 use curve25519_dalek::{MontgomeryPoint, Scalar, constants::X25519_BASEPOINT};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::mpsc::Sender;
@@ -10,12 +10,19 @@ use zeroize::Zeroizing;
 pub struct Seed(Zeroizing<[u8; 32]>);
 
 impl Seed {
-    pub fn random() -> Seed {
-        let mut s = Zeroizing::new([0u8; 32]);
-        getrandom::fill(s.as_mut()).expect("OS random number generator failed");
-        s[0] &= 248;
-        s[31] = s[31] & 127 | 64;
-        Seed(s)
+    pub fn random() -> Result<Seed> {
+        loop {
+            let mut s = Zeroizing::new([0u8; 32]);
+            getrandom::fill(s.as_mut())
+                .map_err(|e| eyre!("OS random number generator failed: {e}"))?;
+            s[0] &= 248;
+            s[31] = s[31] & 127 | 64;
+            // Leave room for every u64 lane offset before crossing the clamping boundary.
+            let seed = Seed(s);
+            if seed.key(u64::MAX).is_some() {
+                return Ok(seed);
+            }
+        }
     }
 
     /// `s0 + 8 * off`, or `None` if the sum is no longer a clamped scalar.
@@ -85,7 +92,7 @@ mod tests {
 
     #[test]
     fn key_stays_clamped() {
-        let seed = Seed::random();
+        let seed = Seed::random().unwrap();
         let k = seed.key(u64::MAX).unwrap();
         assert_eq!(k[0] & 7, 0);
         assert_eq!(k[31] & 0xc0, 0x40);

@@ -17,7 +17,7 @@ use zeroize::Zeroizing;
 
 /// Search for WireGuard keypairs whose base64 public key starts with a prefix.
 #[derive(Bpaf, Debug)]
-#[bpaf(options)]
+#[bpaf(options, version)]
 struct Args {
     /// Match prefixes case-insensitively
     #[bpaf(short, long)]
@@ -37,6 +37,9 @@ fn main() -> Result<()> {
         .install()?;
     let args = args().run();
     let matcher = Matcher::new(&args.prefixes, args.ignore_case)?;
+    if args.count == 0 {
+        return Ok(());
+    }
     let expected = 1.0 / matcher.probability();
     let (tx, rx) = mpsc::channel();
     let ctx = Ctx {
@@ -57,9 +60,13 @@ fn main() -> Result<()> {
         let mut last = (start, 0);
         while found < args.count && !worker.is_finished() {
             if let Ok(hit) = rx.recv_timeout(tick.saturating_sub(last.0.elapsed())) {
-                let private = Zeroizing::new(STANDARD.encode(*hit.private));
+                let private = Zeroizing::new(STANDARD.encode(hit.private.as_slice()));
                 bar.suspend(|| {
-                    println!("private: {}\npublic:  {}", *private, STANDARD.encode(hit.public));
+                    println!(
+                        "private: {}\npublic:  {}",
+                        *private,
+                        STANDARD.encode(hit.public)
+                    );
                     println!("{}", "-".repeat(53));
                 });
                 found += 1;
